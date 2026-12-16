@@ -9,7 +9,11 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.Size
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.transformer.DefaultAssetLoaderFactory
+import androidx.media3.transformer.DefaultDecoderFactory
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
@@ -186,7 +190,8 @@ class VideoExporter(private val context: Context) {
         angle: Int,
         codec: Codec,
         maxLongSide: Int?,
-        out: File
+        out: File,
+        preferSoftwareDecoder: Boolean = false
     ) {
         val info = probe(master)
         val effects = listOf(
@@ -201,7 +206,18 @@ class VideoExporter(private val context: Context) {
             .build()
 
         suspendCancellableCoroutine { cont ->
+            // Se il decoder hardware non parte (occupato o non adatto a quella risoluzione)
+            // si prova il successivo; all'ultimo tentativo si parte da quello software,
+            // più lento ma sempre disponibile.
+            val selector = if (preferSoftwareDecoder) MediaCodecSelector { mime, secure, tunneling ->
+                MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling).sortedBy { if (it.softwareOnly) 0 else 1 }
+            } else MediaCodecSelector.DEFAULT
+            val decoders = DefaultDecoderFactory.Builder(context)
+                .setEnableDecoderFallback(true)
+                .setMediaCodecSelector(selector)
+                .build()
             val transformer = Transformer.Builder(context)
+                .setAssetLoaderFactory(DefaultAssetLoaderFactory(context, decoders, Clock.DEFAULT))
                 .setVideoMimeType(if (codec == Codec.HEVC) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {

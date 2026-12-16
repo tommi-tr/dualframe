@@ -25,12 +25,17 @@ data class PendingJob(
     val createdAt: Long,
     val primaryTrack: CropTrack,
     val secondaryTrack: CropTrack,
-    /** recording = ancora in ripresa (o app chiusa durante la ripresa), ready = da elaborare */
+    /**
+     * recording = ancora in ripresa (o app chiusa durante la ripresa), ready = da elaborare,
+     * parked = tagli non riusciti: il master resta qui finché non si tocca "Riprova".
+     */
     val state: String,
     val attempts: Int = 0,
     val recovered: Boolean = false,
     /** Formati già salvati nella galleria (tag → file), per non rifarli dopo un errore. */
-    val done: Map<String, MediaRef> = emptyMap()
+    val done: Map<String, MediaRef> = emptyMap(),
+    /** Copia 4:3 messa al sicuro in galleria dopo i tentativi falliti (si toglie se poi il taglio riesce). */
+    val original: MediaRef? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("master", masterPath); put("angle", angle); put("codec", codec.name)
@@ -39,6 +44,7 @@ data class PendingJob(
         put("secondary", secondaryTrack.toJson()); put("state", state)
         put("attempts", attempts); put("recovered", recovered)
         put("done", JSONObject().apply { done.forEach { (k, v) -> put(k, v.toJson()) } })
+        original?.let { put("original", it.toJson()) }
     }
 
     companion object {
@@ -58,7 +64,8 @@ data class PendingJob(
             recovered = o.optBoolean("recovered", false),
             done = o.optJSONObject("done")?.let { d ->
                 d.keys().asSequence().mapNotNull { k -> MediaRef.fromJson(d.optJSONObject(k))?.let { k to it } }.toMap()
-            } ?: emptyMap()
+            } ?: emptyMap(),
+            original = MediaRef.fromJson(o.optJSONObject("original"))
         )
     }
 }
@@ -135,6 +142,17 @@ object PendingStore {
 object RecordingGate {
     @Volatile
     var isRecording = false
+
+    /**
+     * La fotocamera è aperta (schermata di ripresa visibile). Il taglio usa gli stessi
+     * decoder/encoder hardware della fotocamera: farli lavorare insieme fa fallire sia
+     * il taglio ("Codec exception") sia l'avvio della ripresa. Quindi si taglia solo
+     * a fotocamera chiusa (app in sottofondo, schermo spento o "Ultimi scatti" aperto).
+     */
+    @Volatile
+    var cameraOpen = false
+
+    val busy get() = isRecording || cameraOpen
 }
 
 // ------------------------------------------------------------------

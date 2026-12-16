@@ -43,6 +43,8 @@ class TakesActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val thumbs = LruCache<String, Bitmap>(80)
     private var lastSignature = ""
+    /** Riprese il cui taglio non è riuscito ma che si possono ritagliare (master ancora presente). */
+    private var parkedIds: Set<String> = emptySet()
 
     private val accent = Color.rgb(255, 176, 32)
     private val muted = Color.rgb(168, 162, 158)
@@ -109,6 +111,8 @@ class TakesActivity : ComponentActivity() {
             contentResolver.registerContentObserver(u, true, mediaObserver)
         }
         pruneAndRefresh()
+        // Qui la fotocamera è chiusa: è il momento giusto per tagliare i video in coda.
+        ExportScheduler.kick(applicationContext)
     }
 
     override fun onResume() {
@@ -148,7 +152,10 @@ class TakesActivity : ComponentActivity() {
             val self = this
             lifecycleScope.launch {
                 val takes = withContext(Dispatchers.IO) { TakeStore.all(applicationContext) }
-                val sig = takes.joinToString { t -> "${t.id}:${t.status}:${t.note}:${t.vertical?.uri}:${t.horizontal?.uri}:" + t.photos.joinToString(",") { "${it.vertical?.uri}|${it.horizontal?.uri}" } }
+                parkedIds = withContext(Dispatchers.IO) {
+                    PendingStore.list(applicationContext).filter { it.state == "parked" }.map { it.id }.toSet()
+                }
+                val sig = parkedIds.joinToString() + takes.joinToString { t -> "${t.id}:${t.status}:${t.note}:${t.vertical?.uri}:${t.horizontal?.uri}:" + t.photos.joinToString(",") { "${it.vertical?.uri}|${it.horizontal?.uri}" } }
                 if (sig != lastSignature) {
                     lastSignature = sig
                     render(takes)
@@ -241,6 +248,22 @@ class TakesActivity : ComponentActivity() {
                 setPadding(0, px(4), 0, 0)
             })
         }
+        if (t.status == "failed" && t.id in parkedIds) {
+            box.addView(TextView(this).apply {
+                text = "↻  Riprova a tagliarlo"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.BLACK)
+                background = GradientDrawable().apply {
+                    cornerRadius = 18 * dp
+                    setColor(Color.rgb(0xD2, 0xFC, 0x50))
+                }
+                setPadding(px(14), px(7), px(14), px(7))
+                setOnClickListener { retry(t.id) }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(8)
+            })
+        }
 
         // Miniature principali
         val row = LinearLayout(this).apply {
@@ -286,6 +309,23 @@ class TakesActivity : ComponentActivity() {
             box.addView(hs)
         }
         return box
+    }
+
+    /** Rimette in coda una ripresa il cui taglio era fallito (ripartendo da zero tentativi). */
+    private fun retry(id: String) {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                val app = applicationContext
+                PendingStore.list(app).firstOrNull { it.id == id && it.state == "parked" }?.let { job ->
+                    PendingStore.save(app, job.copy(state = "ready", attempts = 0))
+                    TakeStore.update(app, id) { it.copy(status = "pending", note = null) }
+                }
+            }
+            ExportScheduler.kick(applicationContext)
+            lastSignature = ""
+            handler.removeCallbacks(refresh)
+            handler.post(refresh)
+        }
     }
 
     /** Miniatura con proporzioni reali (9:16 o 16:9) e altezza fissa. */

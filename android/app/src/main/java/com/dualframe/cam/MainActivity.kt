@@ -289,11 +289,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Fotocamera aperta: il taglio in sottofondo si ferma (riprende appena esci).
+        RecordingGate.cameraOpen = true
+        ExportScheduler.pause(applicationContext)
         // Se la ripresa si era interrotta mentre l'app era in sottofondo, chiudila per bene.
         if (recordingActive && !controller.isRecording) finishRecording(null, forced = true)
         lifecycleScope.launch {
             withContext(Dispatchers.IO) { PendingStore.recoverOrphans(applicationContext) }
-            ExportScheduler.kick(applicationContext)
             refreshPending()
             loadGalleryThumb()
         }
@@ -334,6 +336,9 @@ class MainActivity : ComponentActivity() {
         handler.removeCallbacks(pendingPoll)
         // Uscendo dall'app la ripresa si chiude e il video viene salvato.
         if (recordingActive || controller.isRecording) requestStop()
+        // Fotocamera chiusa: ora i video possono essere tagliati senza disturbare la ripresa.
+        RecordingGate.cameraOpen = false
+        ExportScheduler.kick(applicationContext)
         super.onStop()
     }
 
@@ -525,8 +530,8 @@ class MainActivity : ComponentActivity() {
         val n = pendingCount
         processing.text = when {
             recordingActive -> "$n video da tagliare dopo la ripresa"
-            n == 1 -> "Taglio 1 video nei due formati…"
-            else -> "Taglio $n video nei due formati…"
+            n == 1 -> "1 video da tagliare: lo faccio quando esci dalla fotocamera"
+            else -> "$n video da tagliare: li faccio quando esci dalla fotocamera"
         }
         processing.visibility = View.VISIBLE
     }
@@ -999,9 +1004,10 @@ class MainActivity : ComponentActivity() {
                 if (forced) showToast("Ripresa chiusa: il video è al sicuro e verrà tagliato a breve")
                 else showToast("Video salvato · lo taglio nei due formati")
             } else {
+                // Nessun fotogramma registrato: non c'è niente da perdere, quindi niente voce vuota.
                 PendingStore.remove(app, job)
-                TakeStore.update(app, job.id) { it.copy(status = "failed", note = "Registrazione non riuscita") }
-                if (!forced) showToast("Registrazione non riuscita")
+                TakeStore.remove(app, job.id)
+                if (!forced) showToast("La ripresa non è partita: premi di nuovo REC")
             }
         }
         primaryTrack = null

@@ -26,7 +26,7 @@ object ExportScheduler {
     private const val NAME = "camera-dual-export"
 
     fun kick(context: Context) {
-        if (RecordingGate.isRecording) return
+        if (RecordingGate.busy) return
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<ExportWorker>().build()
@@ -94,7 +94,7 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         var failures = 0
 
         while (true) {
-            if (RecordingGate.isRecording) return Result.success() // riprenderà dopo la ripresa
+            if (RecordingGate.busy) return Result.success() // riprenderà dopo la ripresa
             val job = withContext(Dispatchers.IO) { PendingStore.list(ctx) }
                 .firstOrNull { it.state == "ready" && it.id !in tried } ?: break
             tried += job.id
@@ -110,11 +110,23 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                // Se nel frattempo si è riaperta la fotocamera l'errore non conta: si riprova dopo.
+                if (RecordingGate.busy) return Result.success()
                 failures++
-                withContext(Dispatchers.IO) { fail(ctx, job, e.message ?: e.javaClass.simpleName) }
+                withContext(Dispatchers.IO) { fail(ctx, job, shortReason(e)) }
             }
         }
         return if (failures > 0) Result.retry() else Result.success()
+    }
+
+    /** Messaggio breve e leggibile (le eccezioni dei codec sono lunghissime). */
+    private fun shortReason(e: Throwable): String {
+        val m = (e.message ?: e.javaClass.simpleName)
+        return when {
+            m.contains("codec", ignoreCase = true) || e.cause?.javaClass?.simpleName?.contains("Codec") == true ->
+                "decoder video occupato o non disponibile"
+            else -> m.take(80)
+        }
     }
 
     private fun stamp(job: PendingJob): String =
@@ -152,7 +164,8 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             val out = File(ctx.cacheDir, "out_${job.id}_$tag.mp4")
             try {
                 withContext(Dispatchers.Main) {
-                    exporter.export(master, track, job.angle, job.codec, job.maxLongSide, out)
+                    exporter.export(master, track, job.angle, job.codec, job.maxLongSide, out,
+                        preferSoftwareDecoder = job.attempts >= 2)
                 }
                 val oi = exporter.probe(out)
                 val saved = withContext(Dispatchers.IO) {
@@ -170,29 +183,49 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val done = job.done
         withContext(Dispatchers.IO) {
             TakeStore.update(ctx, job.id) {
-                it.copy(status = "done", durationMs = duration, vertical = done["9x16"], horizontal = done["16x9"])
+                it.copy(status = "done", durationMs = duration, vertical = done["9x16"], horizontal = done["16x9"], note = null)
             }
+            // La copia 4:3 di sicurezza non serve più.
+            job.original?.let { o -> runCatching { ctx.contentResolver.delete(android.net.Uri.parse(o.uri), null, null) } }
             PendingStore.remove(ctx, job)
         }
     }
 
-    /** Dopo 3 tentativi falliti salva il master così com'è: la ripresa non va mai persa. */
+    /**
+     * Dopo 3 tentativi falliti mette al sicuro una copia 4:3 nella galleria ma NON butta il master
+     * né il percorso dei riquadri: il lavoro resta "parcheggiato" e si può ritagliare con "Riprova".
+     */
     private fun fail(ctx: Context, job: PendingJob, message: String) {
         val attempts = job.attempts + 1
         if (attempts < 3) {
             PendingStore.save(ctx, job.copy(attempts = attempts))
-            TakeStore.update(ctx, job.id) { it.copy(note = "Nuovo tentativo in corso… ($message)") }
+            TakeStore.update(ctx, job.id) { it.copy(note = "Nuovo tentativo tra poco… ($message)") }
             return
         }
         val master = File(job.masterPath)
         val info = runCatching { VideoExporter(ctx).probe(master) }.getOrNull()
-        val saved = if (info != null && info.width > 0 && master.length() > 0) {
+        val readable = info != null && info.width > 0 && master.length() > 0
+        val saved = if (readable && job.original == null) {
             MediaSaver.saveVideo(ctx, master, "${MediaSaver.PREFIX}_${stamp(job)}_originale",
-                Folders.ORIGINALS, info.displayW, info.displayH)
+                Folders.ORIGINALS, info!!.displayW, info.displayH)
         } else null
+        if (readable) {
+            PendingStore.save(ctx, job.copy(state = "parked", attempts = attempts,
+                original = job.original ?: MediaRef.of(saved)))
+            TakeStore.update(ctx, job.id) {
+                it.copy(
+                    status = "failed",
+                    vertical = job.done["9x16"] ?: it.vertical,
+                    horizontal = job.done["16x9"] ?: it.horizontal,
+                    note = "Taglio non riuscito ($message). Il video è al sicuro: l'originale 4:3 è in " +
+                        "\"Camera Dual Originali\". Tocca Riprova per tagliarlo di nuovo."
+                )
+            }
+            return
+        }
         // Un file danneggiato non si butta: resta in Android/data/com.dualframe.cam/files/Danneggiati
         // (raggiungibile dal computer) per un eventuale recupero con programmi appositi.
-        if (saved == null && master.exists() && master.length() > 0) {
+        if (master.exists() && master.length() > 0) {
             runCatching {
                 val dir = ctx.getExternalFilesDir("Danneggiati")
                 if (dir != null) {
@@ -207,10 +240,10 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 status = "failed",
                 vertical = job.done["9x16"] ?: it.vertical,
                 horizontal = job.done["16x9"] ?: it.horizontal,
-                note = if (saved != null) "Non sono riuscito a tagliarlo: l'originale 4:3 è in \"Camera Dual Originali\""
-                else "Video danneggiato: il file grezzo è in Android/data/com.dualframe.cam/files/Danneggiati"
+                note = "Video danneggiato: il file grezzo è in Android/data/com.dualframe.cam/files/Danneggiati"
             )
         }
         PendingStore.remove(ctx, job)
     }
+
 }

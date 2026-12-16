@@ -11,8 +11,8 @@ android {
         applicationId = "com.dualframe.cam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
 
     // Stessa chiave per ogni build (qui e su GitHub): così ogni nuovo APK si installa
@@ -71,6 +71,7 @@ dependencies {
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")
     implementation("androidx.media3:media3-common:$media3")
+    implementation("androidx.media3:media3-exoplayer:$media3")
 
     implementation("androidx.work:work-runtime-ktx:2.9.1")
 }
