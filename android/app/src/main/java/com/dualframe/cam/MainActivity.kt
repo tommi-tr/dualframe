@@ -500,7 +500,7 @@ class MainActivity : ComponentActivity() {
             statusChip.textSize = 13f
         } else {
             statusChip.setBackgroundResource(R.drawable.bg_pill_overlay)
-            statusChip.text = "Tocca: sposta il $secLabel · Pizzica: ridimensiona · Tieni premuto: fuoco"
+            statusChip.text = "Trascina i cursori (anche entrambi) · Pizzica: ridimensiona · Tieni premuto: fuoco"
             statusChip.typeface = Typeface.DEFAULT_BOLD
             statusChip.textSize = 10f
         }
@@ -884,8 +884,35 @@ class MainActivity : ComponentActivity() {
 
     // ---------- Video ----------
 
-    private fun startRecording() {
+    /** Ultimo avanzamento della durata registrata: se resta ferma la ripresa è bloccata. */
+    private var lastRecDurNs = 0L
+    private var lastProgressAt = 0L
+    /** Ripartenze automatiche fatte per questa pressione di REC. */
+    private var stallRestarts = 0
+    private var restartAfterStall = false
+
+    /**
+     * Controllo ogni secondo: se il contatore resta fermo (es. a 00:00) per 4 s, la ripresa
+     * si è bloccata. Si chiude salvando ciò che c'è e si riparte da soli una volta.
+     */
+    private val stallCheck = object : Runnable {
+        override fun run() {
+            if (!recordingActive) return
+            if (SystemClock.elapsedRealtime() - lastProgressAt > 4000) {
+                val canRestart = stallRestarts < 2
+                restartAfterStall = canRestart
+                showToast(if (canRestart) "La ripresa si era bloccata: riparto da solo…"
+                          else "La fotocamera non registra: prova un'altra risoluzione o lente")
+                requestStop()
+                return
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun startRecording(auto: Boolean = false) {
         if (recordingActive || controller.isRecording) return
+        if (!auto) stallRestarts = 0
         val id = MediaSaver.timestamp()
         val file = PendingStore.newMasterFile(this, id)
         recAngle = angle
@@ -928,6 +955,8 @@ class MainActivity : ComponentActivity() {
 
     private val startWatchdog = Runnable {
         if (!recordingActive && controller.isRecording) {
+            // La fotocamera non ha mai iniziato: si riprova da soli.
+            restartAfterStall = stallRestarts < 2
             controller.stopRecording()
             finishRecording(currentJob, forced = true)
         }
@@ -945,6 +974,10 @@ class MainActivity : ComponentActivity() {
         when (event) {
             is VideoRecordEvent.Start -> {
                 handler.removeCallbacks(startWatchdog)
+                lastRecDurNs = 0L
+                lastProgressAt = SystemClock.elapsedRealtime()
+                handler.removeCallbacks(stallCheck)
+                handler.postDelayed(stallCheck, 1000)
                 recStartNs = SystemClock.elapsedRealtimeNanos()
                 recordingActive = true
                 if (settings.flash == FlashMode.ON) controller.setTorch(true)
@@ -952,7 +985,12 @@ class MainActivity : ComponentActivity() {
                 refreshUi()
             }
             is VideoRecordEvent.Status -> {
-                val s = event.recordingStats.recordedDurationNanos / 1_000_000_000L
+                val dur = event.recordingStats.recordedDurationNanos
+                if (dur > lastRecDurNs) {
+                    lastRecDurNs = dur
+                    lastProgressAt = SystemClock.elapsedRealtime()
+                }
+                val s = dur / 1_000_000_000L
                 if (s != recSeconds) {
                     recSeconds = s
                     refreshUi()
@@ -978,6 +1016,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun finishRecording(job0: PendingJob?, forced: Boolean, failed: Boolean = false) {
         val job = job0 ?: currentJob
+        handler.removeCallbacks(stallCheck)
         handler.removeCallbacks(startWatchdog)
         handler.removeCallbacks(stopWatchdog)
         controller.clearRecording()
@@ -1001,13 +1040,15 @@ class MainActivity : ComponentActivity() {
                     state = "ready"
                 )
                 PendingStore.save(app, ready)
-                if (forced) showToast("Ripresa chiusa: il video è al sicuro e verrà tagliato a breve")
-                else showToast("Video salvato · lo taglio nei due formati")
+                if (!restartAfterStall) {
+                    if (forced) showToast("Ripresa chiusa: il video è al sicuro e verrà tagliato a breve")
+                    else showToast("Video salvato · lo taglio nei due formati")
+                }
             } else {
                 // Nessun fotogramma registrato: non c'è niente da perdere, quindi niente voce vuota.
                 PendingStore.remove(app, job)
                 TakeStore.remove(app, job.id)
-                if (!forced) showToast("La ripresa non è partita: premi di nuovo REC")
+                if (!forced && !restartAfterStall) showToast("La ripresa non è partita: premi di nuovo REC")
             }
         }
         primaryTrack = null
@@ -1016,6 +1057,19 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { refreshPending() }
         updateProcessing()
         refreshUi()
+        if (restartAfterStall) {
+            // Ripartenza: si riaggancia la fotocamera (libera encoder e sensore) e si riprende.
+            restartAfterStall = false
+            stallRestarts++
+            handler.postDelayed({
+                if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@postDelayed
+                rebind()
+                handler.postDelayed({
+                    if (!recordingActive && !controller.isRecording &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startRecording(auto = true)
+                }, 900)
+            }, 400)
+        }
     }
 
     /**

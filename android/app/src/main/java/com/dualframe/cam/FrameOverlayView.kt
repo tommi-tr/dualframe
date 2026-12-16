@@ -262,7 +262,7 @@ class FrameOverlayView @JvmOverloads constructor(
 
     private fun nearGrip(r: RectF, x: Float, y: Float): Boolean {
         val c = gripCenter(r, tmpPt)
-        return hypot(x - c.x, y - c.y) < 36f * density
+        return hypot(x - c.x, y - c.y) < 44f * density
     }
 
     // ---- Gesti ----
@@ -281,11 +281,6 @@ class FrameOverlayView @JvmOverloads constructor(
         d.lastX = x; d.lastY = y
     }
 
-    private fun hits(r: RectF, x: Float, y: Float): Boolean {
-        val pad = 16f * density
-        return nearGrip(r, x, y) || RectF(r).apply { inset(-pad, -pad) }.contains(x, y)
-    }
-
     /**
      * Secondo dito: se tocca l'altro riquadro (la sua maniglia, o una sua parte che non è
      * dentro al riquadro già tenuto) lo prende e lo sposta in contemporanea.
@@ -296,17 +291,9 @@ class FrameOverlayView @JvmOverloads constructor(
         val holdS = held(Target.SECONDARY)
         if (holdP == holdS) return null // nessuno (o entrambi) già tenuto
         return if (holdS) {
-            when {
-                nearGrip(pRect, x, y) -> Target.PRIMARY
-                pRect.contains(x, y) && !sRect.contains(x, y) -> Target.PRIMARY
-                else -> null
-            }
+            if (nearGrip(pRect, x, y)) Target.PRIMARY else null
         } else {
-            when {
-                nearGrip(sRect, x, y) -> Target.SECONDARY
-                hits(sRect, x, y) && !pRect.contains(x, y) -> Target.SECONDARY
-                else -> null
-            }
+            if (nearGrip(sRect, x, y)) Target.SECONDARY else null
         }
     }
 
@@ -316,11 +303,10 @@ class FrameOverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 updateRects()
                 downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
-                val pad = 16f * density
+                // I riquadri si spostano solo dal loro cursore: toccare altrove non muove niente.
                 val target = when {
                     nearGrip(sRect, e.x, e.y) -> Target.SECONDARY
                     nearGrip(pRect, e.x, e.y) -> Target.PRIMARY
-                    RectF(sRect).apply { inset(-pad, -pad) }.contains(e.x, e.y) -> Target.SECONDARY
                     else -> null
                 }
                 drags.clear()
@@ -366,11 +352,6 @@ class FrameOverlayView @JvmOverloads constructor(
                 if (pendingTap && hypot(e.x - downX, e.y - downY) > touchSlop) {
                     pendingTap = false
                     removeCallbacks(longPress)
-                    if (d.target == null) {
-                        // Trascinamento iniziato fuori dal riquadro: il 16:9/9:16 va sotto al dito e lo segue.
-                        d.target = Target.SECONDARY
-                        d.follow = true
-                    }
                 }
                 if (!pendingTap) applyDrag(d, e.x, e.y) else { d.lastX = e.x; d.lastY = e.y }
             }
@@ -386,11 +367,8 @@ class FrameOverlayView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
-                if (pendingTap && width > 0 && height > 0) {
-                    // Tocco singolo: il riquadro secondario si sposta subito lì.
-                    setSecondary(secondaryState.copy(cx = e.x / width, cy = e.y / height))
-                    ringX = e.x; ringY = e.y
-                    ringUntil = System.currentTimeMillis() + 600
+                if (pendingTap) {
+                    // Tocco singolo: non sposta niente (chiude solo eventuali menu).
                     onTap?.invoke(e.x, e.y)
                     performClick()
                 }
