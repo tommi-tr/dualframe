@@ -141,8 +141,17 @@ class FrameOverlayView @JvmOverloads constructor(
     private val sRect = RectF()
     private val path = Path()
 
-    private var dragTarget: Target? = null
-    private var followFinger = false
+    /** Un dito che trascina: quale riquadro tiene e dov'era all'ultimo movimento. */
+    private class Drag(var target: Target?, var follow: Boolean, var lastX: Float, var lastY: Float)
+
+    /** Dita attive (id del puntatore → trascinamento). Con due dita su riquadri diversi si muovono entrambi. */
+    private val drags = HashMap<Int, Drag>()
+    /** Due dita, ognuna su un riquadro diverso: ciascuna sposta il suo (niente pinch). */
+    private var dualDrag = false
+    /** Due dita sullo stesso riquadro: ridimensiona. */
+    private var pinching = false
+
+    private fun held(t: Target) = drags.values.any { !pendingTap && (it.target == t || (t == Target.SECONDARY && it.follow)) }
     private var pendingTap = false
     private var downX = 0f
     private var downY = 0f
@@ -157,7 +166,7 @@ class FrameOverlayView @JvmOverloads constructor(
     private val longPress = Runnable {
         if (pendingTap) {
             pendingTap = false
-            dragTarget = null
+            drags.clear()
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             onLongPress?.invoke(downX, downY)
             invalidate()
@@ -167,6 +176,7 @@ class FrameOverlayView @JvmOverloads constructor(
     private val scaleDetector = ScaleGestureDetector(context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                if (dualDrag) return false
                 pendingTap = false
                 removeCallbacks(longPress)
                 updateRects()
@@ -179,6 +189,7 @@ class FrameOverlayView @JvmOverloads constructor(
             }
 
             override fun onScale(d: ScaleGestureDetector): Boolean {
+                if (dualDrag) return true
                 if (pinchTarget == Target.PRIMARY) {
                     setPrimary(primaryState.copy(scale = primaryState.scale * d.scaleFactor))
                 } else {
@@ -256,6 +267,49 @@ class FrameOverlayView @JvmOverloads constructor(
 
     // ---- Gesti ----
 
+    private fun applyDrag(d: Drag, x: Float, y: Float) {
+        if (width <= 0 || height <= 0) return
+        when {
+            d.follow -> setSecondary(secondaryState.copy(cx = x / width, cy = y / height))
+            d.target == Target.SECONDARY -> setSecondary(secondaryState.copy(
+                cx = secondaryState.cx + (x - d.lastX) / width,
+                cy = secondaryState.cy + (y - d.lastY) / height))
+            d.target == Target.PRIMARY -> setPrimary(primaryState.copy(
+                cx = primaryState.cx + (x - d.lastX) / width,
+                cy = primaryState.cy + (y - d.lastY) / height))
+        }
+        d.lastX = x; d.lastY = y
+    }
+
+    private fun hits(r: RectF, x: Float, y: Float): Boolean {
+        val pad = 16f * density
+        return nearGrip(r, x, y) || RectF(r).apply { inset(-pad, -pad) }.contains(x, y)
+    }
+
+    /**
+     * Secondo dito: se tocca l'altro riquadro (la sua maniglia, o una sua parte che non è
+     * dentro al riquadro già tenuto) lo prende e lo sposta in contemporanea.
+     */
+    private fun secondFingerTarget(x: Float, y: Float): Target? {
+        updateRects()
+        val holdP = held(Target.PRIMARY)
+        val holdS = held(Target.SECONDARY)
+        if (holdP == holdS) return null // nessuno (o entrambi) già tenuto
+        return if (holdS) {
+            when {
+                nearGrip(pRect, x, y) -> Target.PRIMARY
+                pRect.contains(x, y) && !sRect.contains(x, y) -> Target.PRIMARY
+                else -> null
+            }
+        } else {
+            when {
+                nearGrip(sRect, x, y) -> Target.SECONDARY
+                hits(sRect, x, y) && !pRect.contains(x, y) -> Target.SECONDARY
+                else -> null
+            }
+        }
+    }
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(e)
         when (e.actionMasked) {
@@ -263,48 +317,72 @@ class FrameOverlayView @JvmOverloads constructor(
                 updateRects()
                 downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
                 val pad = 16f * density
-                dragTarget = when {
+                val target = when {
                     nearGrip(sRect, e.x, e.y) -> Target.SECONDARY
                     nearGrip(pRect, e.x, e.y) -> Target.PRIMARY
                     RectF(sRect).apply { inset(-pad, -pad) }.contains(e.x, e.y) -> Target.SECONDARY
                     else -> null
                 }
-                followFinger = false
+                drags.clear()
+                drags[e.getPointerId(0)] = Drag(target, false, e.x, e.y)
+                dualDrag = false
+                pinching = false
                 pendingTap = true
                 postDelayed(longPress, longPressTimeout)
                 parent?.requestDisallowInterceptTouchEvent(true)
                 invalidate()
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                pendingTap = false
                 removeCallbacks(longPress)
+                val i = e.actionIndex
+                val x = e.getX(i)
+                val y = e.getY(i)
+                // Il primo dito diventa un trascinamento vero (non più un tocco).
+                pendingTap = false
+                val t = if (!pinching && !dualDrag && drags.size == 1) secondFingerTarget(x, y) else null
+                if (t != null) {
+                    dualDrag = true
+                    drags[e.getPointerId(i)] = Drag(t, false, x, y)
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                } else if (!dualDrag) {
+                    pinching = true
+                }
+                invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
-                if (scaleDetector.isInProgress || e.pointerCount > 1) {
-                    lastX = e.x; lastY = e.y
+                if (dualDrag) {
+                    for (i in 0 until e.pointerCount) {
+                        drags[e.getPointerId(i)]?.let { applyDrag(it, e.getX(i), e.getY(i)) }
+                    }
                     return true
                 }
+                if (pinching || scaleDetector.isInProgress || e.pointerCount > 1) {
+                    for (i in 0 until e.pointerCount) {
+                        drags[e.getPointerId(i)]?.let { it.lastX = e.getX(i); it.lastY = e.getY(i) }
+                    }
+                    return true
+                }
+                val d = drags[e.getPointerId(0)] ?: return true
                 if (pendingTap && hypot(e.x - downX, e.y - downY) > touchSlop) {
                     pendingTap = false
                     removeCallbacks(longPress)
-                    if (dragTarget == null) {
+                    if (d.target == null) {
                         // Trascinamento iniziato fuori dal riquadro: il 16:9/9:16 va sotto al dito e lo segue.
-                        dragTarget = Target.SECONDARY
-                        followFinger = true
+                        d.target = Target.SECONDARY
+                        d.follow = true
                     }
                 }
-                if (!pendingTap && width > 0 && height > 0) {
-                    when {
-                        followFinger -> setSecondary(secondaryState.copy(cx = e.x / width, cy = e.y / height))
-                        dragTarget == Target.SECONDARY -> setSecondary(secondaryState.copy(
-                            cx = secondaryState.cx + (e.x - lastX) / width,
-                            cy = secondaryState.cy + (e.y - lastY) / height))
-                        dragTarget == Target.PRIMARY -> setPrimary(primaryState.copy(
-                            cx = primaryState.cx + (e.x - lastX) / width,
-                            cy = primaryState.cy + (e.y - lastY) / height))
-                    }
+                if (!pendingTap) applyDrag(d, e.x, e.y) else { d.lastX = e.x; d.lastY = e.y }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                drags.remove(e.getPointerId(e.actionIndex))
+                // Il dito che resta continua da dov'è, senza salti.
+                for (i in 0 until e.pointerCount) {
+                    if (i == e.actionIndex) continue
+                    drags[e.getPointerId(i)]?.let { it.lastX = e.getX(i); it.lastY = e.getY(i) }
                 }
-                lastX = e.x; lastY = e.y
+                if (e.pointerCount - 1 <= 1) pinching = false
+                invalidate()
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
@@ -316,12 +394,12 @@ class FrameOverlayView @JvmOverloads constructor(
                     onTap?.invoke(e.x, e.y)
                     performClick()
                 }
-                dragTarget = null; followFinger = false; pendingTap = false
+                drags.clear(); dualDrag = false; pinching = false; pendingTap = false
                 invalidate()
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
-                dragTarget = null; followFinger = false; pendingTap = false
+                drags.clear(); dualDrag = false; pinching = false; pendingTap = false
                 invalidate()
             }
         }
@@ -357,15 +435,14 @@ class FrameOverlayView @JvmOverloads constructor(
             }
         }
 
-        val dragging = !pendingTap && dragTarget != null
-        if (dragging && dragTarget == Target.PRIMARY) {
+        if (held(Target.PRIMARY)) {
             glowPaint.color = Color.argb(90, 255, 255, 255)
             canvas.drawRect(p, glowPaint)
         }
         canvas.drawRect(p, primaryPaint)
 
         secondaryPaint.color = accent
-        if (dragging && dragTarget == Target.SECONDARY) {
+        if (held(Target.SECONDARY)) {
             glowPaint.color = (accent and 0x00FFFFFF) or 0x55000000
             canvas.drawRect(s, glowPaint)
         }

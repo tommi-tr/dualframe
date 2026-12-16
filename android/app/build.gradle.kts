@@ -11,8 +11,8 @@ android {
         applicationId = "com.dualframe.cam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
     }
 
     // Stessa chiave per ogni build (qui e su GitHub): così ogni nuovo APK si installa
