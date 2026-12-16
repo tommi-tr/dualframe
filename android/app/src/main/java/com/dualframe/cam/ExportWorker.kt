@@ -16,6 +16,7 @@ import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -29,6 +30,15 @@ object ExportScheduler {
         if (RecordingGate.busy) return
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<ExportWorker>().build()
+        )
+    }
+
+    /** "Forza il taglio": riparte da capo anche se un taglio precedente si era piantato. */
+    fun force(context: Context) {
+        if (RecordingGate.isRecording) return
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            NAME, ExistingWorkPolicy.REPLACE,
             OneTimeWorkRequestBuilder<ExportWorker>().build()
         )
     }
@@ -48,6 +58,13 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     companion object {
         private const val CHANNEL = "export"
         private const val NOTIF_ID = 42
+
+        /**
+         * Metodi di taglio, dal migliore al più sicuro:
+         * 0 normale · 1 decoder software · 2 software a risoluzione ridotta · 3 software, H.264, 720p.
+         */
+        const val LEVELS = 4
+        val LEVEL_NAMES = listOf("normale", "decoder software", "risoluzione ridotta", "massima compatibilità")
     }
 
     private fun foregroundInfo(text: String): ForegroundInfo {
@@ -96,7 +113,9 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         while (true) {
             if (RecordingGate.busy) return Result.success() // riprenderà dopo la ripresa
             val job = withContext(Dispatchers.IO) { PendingStore.list(ctx) }
-                .firstOrNull { it.state == "ready" && it.id !in tried } ?: break
+                .filter { it.state == "ready" && it.id !in tried }
+                .sortedByDescending { it.forced } // quelli forzati passano davanti
+                .firstOrNull() ?: break
             tried += job.id
             val waiting = withContext(Dispatchers.IO) { PendingStore.list(ctx) }.count { it.state == "ready" }
             goForeground(if (waiting > 1) "Taglio $waiting video nei due formati…" else "Taglio il video nei due formati…")
@@ -105,8 +124,12 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 failures++
                 continue
             }
+            if (job.forced) {
+                if (!insist(ctx, exporter, job)) return Result.success()
+                continue
+            }
             try {
-                process(ctx, exporter, job)
+                process(ctx, exporter, job, if (job.attempts >= 2) 1 else 0)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -117,6 +140,42 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             }
         }
         return if (failures > 0) Result.retry() else Result.success()
+    }
+
+    /**
+     * Prova tutti i metodi uno dopo l'altro finché uno funziona. Se falliscono tutti
+     * il video resta al sicuro (parcheggiato) e si può forzare di nuovo.
+     * Ritorna false se si è dovuto fermare perché è stata riaperta la fotocamera.
+     */
+    private suspend fun insist(ctx: Context, exporter: VideoExporter, job0: PendingJob): Boolean {
+        var last = ""
+        for (level in 0 until LEVELS) {
+            if (RecordingGate.busy) return false
+            // Rilegge il lavoro: contiene i formati già salvati nei tentativi precedenti.
+            val job = withContext(Dispatchers.IO) { PendingStore.list(ctx) }.firstOrNull { it.id == job0.id } ?: return true
+            if (job.state != "ready") return true
+            withContext(Dispatchers.IO) {
+                TakeStore.update(ctx, job.id) {
+                    it.copy(note = "Forzo il taglio: metodo ${level + 1} di $LEVELS (${LEVEL_NAMES[level]})" +
+                        if (last.isNotEmpty()) " · il precedente non è riuscito: $last" else "")
+                }
+            }
+            goForeground("Forzo il taglio · metodo ${level + 1} di $LEVELS")
+            try {
+                process(ctx, exporter, job, level)
+                return true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (RecordingGate.busy) return false
+                last = shortReason(e)
+            }
+        }
+        withContext(Dispatchers.IO) {
+            val job = PendingStore.list(ctx).firstOrNull { it.id == job0.id } ?: return@withContext
+            fail(ctx, job.copy(attempts = 2, forced = false), "provati tutti i $LEVELS metodi, ultimo errore: $last")
+        }
+        return true
     }
 
     /** Messaggio breve e leggibile (le eccezioni dei codec sono lunghissime). */
@@ -141,7 +200,7 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         d
     }.getOrDefault(0L)
 
-    private suspend fun process(ctx: Context, exporter: VideoExporter, job0: PendingJob) {
+    private suspend fun process(ctx: Context, exporter: VideoExporter, job0: PendingJob, level: Int) {
         var job = job0
         val master = File(job.masterPath)
         if (!master.exists() || master.length() == 0L) {
@@ -163,10 +222,22 @@ class ExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             if (job.done.containsKey(tag)) continue
             val out = File(ctx.cacheDir, "out_${job.id}_$tag.mp4")
             try {
-                withContext(Dispatchers.Main) {
-                    exporter.export(master, track, job.angle, job.codec, job.maxLongSide, out,
-                        preferSoftwareDecoder = job.attempts >= 2)
+                val maxLong = when {
+                    level >= 3 -> 1280
+                    level >= 2 -> minOf(job.maxLongSide ?: 1920, 1920)
+                    else -> job.maxLongSide
                 }
+                val codec = if (level >= 3) Codec.H264 else job.codec
+                // Se un taglio si pianta non si aspetta all'infinito.
+                val limitMs = maxOf(180_000L, duration * 10)
+                val ok = withTimeoutOrNull(limitMs) {
+                    withContext(Dispatchers.Main) {
+                        exporter.export(master, track, job.angle, codec, maxLong, out,
+                            preferSoftwareDecoder = level >= 1)
+                    }
+                    true
+                }
+                if (ok == null) throw IllegalStateException("il taglio si era bloccato")
                 val oi = exporter.probe(out)
                 val saved = withContext(Dispatchers.IO) {
                     MediaSaver.saveVideo(ctx, out, "${MediaSaver.PREFIX}_${ts}_$tag",

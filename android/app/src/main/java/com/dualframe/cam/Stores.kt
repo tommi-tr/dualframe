@@ -35,7 +35,9 @@ data class PendingJob(
     /** Formati già salvati nella galleria (tag → file), per non rifarli dopo un errore. */
     val done: Map<String, MediaRef> = emptyMap(),
     /** Copia 4:3 messa al sicuro in galleria dopo i tentativi falliti (si toglie se poi il taglio riesce). */
-    val original: MediaRef? = null
+    val original: MediaRef? = null,
+    /** "Forza il taglio": insiste con tutti i metodi, uno dopo l'altro, e passa davanti agli altri. */
+    val forced: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("master", masterPath); put("angle", angle); put("codec", codec.name)
@@ -45,6 +47,7 @@ data class PendingJob(
         put("attempts", attempts); put("recovered", recovered)
         put("done", JSONObject().apply { done.forEach { (k, v) -> put(k, v.toJson()) } })
         original?.let { put("original", it.toJson()) }
+        put("forced", forced)
     }
 
     companion object {
@@ -65,7 +68,8 @@ data class PendingJob(
             done = o.optJSONObject("done")?.let { d ->
                 d.keys().asSequence().mapNotNull { k -> MediaRef.fromJson(d.optJSONObject(k))?.let { k to it } }.toMap()
             } ?: emptyMap(),
-            original = MediaRef.fromJson(o.optJSONObject("original"))
+            original = MediaRef.fromJson(o.optJSONObject("original")),
+            forced = o.optBoolean("forced", false)
         )
     }
 }

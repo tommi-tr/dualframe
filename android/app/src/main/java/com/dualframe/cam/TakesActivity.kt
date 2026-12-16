@@ -43,8 +43,8 @@ class TakesActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val thumbs = LruCache<String, Bitmap>(80)
     private var lastSignature = ""
-    /** Riprese il cui taglio non è riuscito ma che si possono ritagliare (master ancora presente). */
-    private var parkedIds: Set<String> = emptySet()
+    /** Stato dei lavori di taglio ancora presenti (id → ready / parked / recording), con "forzato". */
+    private var jobStates: Map<String, Pair<String, Boolean>> = emptyMap()
 
     private val accent = Color.rgb(255, 176, 32)
     private val muted = Color.rgb(168, 162, 158)
@@ -152,10 +152,10 @@ class TakesActivity : ComponentActivity() {
             val self = this
             lifecycleScope.launch {
                 val takes = withContext(Dispatchers.IO) { TakeStore.all(applicationContext) }
-                parkedIds = withContext(Dispatchers.IO) {
-                    PendingStore.list(applicationContext).filter { it.state == "parked" }.map { it.id }.toSet()
+                jobStates = withContext(Dispatchers.IO) {
+                    PendingStore.list(applicationContext).associate { it.id to (it.state to it.forced) }
                 }
-                val sig = parkedIds.joinToString() + takes.joinToString { t -> "${t.id}:${t.status}:${t.note}:${t.vertical?.uri}:${t.horizontal?.uri}:" + t.photos.joinToString(",") { "${it.vertical?.uri}|${it.horizontal?.uri}" } }
+                val sig = jobStates.toString() + takes.joinToString { t -> "${t.id}:${t.status}:${t.note}:${t.vertical?.uri}:${t.horizontal?.uri}:" + t.photos.joinToString(",") { "${it.vertical?.uri}|${it.horizontal?.uri}" } }
                 if (sig != lastSignature) {
                     lastSignature = sig
                     render(takes)
@@ -248,9 +248,13 @@ class TakesActivity : ComponentActivity() {
                 setPadding(0, px(4), 0, 0)
             })
         }
-        if (t.status == "failed" && t.id in parkedIds) {
+        // "Forza il taglio": per i tagli falliti (video conservato) o rimasti fermi in coda.
+        val js = jobStates[t.id]
+        val canForce = js != null && !js.second &&
+            ((t.status == "failed" && js.first == "parked") || (t.status == "pending" && js.first == "ready"))
+        if (canForce) {
             box.addView(TextView(this).apply {
-                text = "↻  Riprova a tagliarlo"
+                text = if (t.status == "failed") "⚡  Forza il taglio" else "⚡  Forza adesso"
                 textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.BLACK)
@@ -259,9 +263,15 @@ class TakesActivity : ComponentActivity() {
                     setColor(Color.rgb(0xD2, 0xFC, 0x50))
                 }
                 setPadding(px(14), px(7), px(14), px(7))
-                setOnClickListener { retry(t.id) }
+                setOnClickListener { force(t.id) }
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = px(8)
+            })
+            box.addView(TextView(this).apply {
+                text = "Insiste provando ${ExportWorker.LEVELS} metodi diversi, fino al più compatibile. Il video originale resta al sicuro."
+                textSize = 11f
+                setTextColor(muted)
+                setPadding(0, px(4), 0, 0)
             })
         }
 
@@ -311,17 +321,17 @@ class TakesActivity : ComponentActivity() {
         return box
     }
 
-    /** Rimette in coda una ripresa il cui taglio era fallito (ripartendo da zero tentativi). */
-    private fun retry(id: String) {
+    /** Rimette in coda la ripresa in modalità "insisti": passa davanti e prova tutti i metodi. */
+    private fun force(id: String) {
         lifecycleScope.launch {
             withContext(Dispatchers.IO) {
                 val app = applicationContext
-                PendingStore.list(app).firstOrNull { it.id == id && it.state == "parked" }?.let { job ->
-                    PendingStore.save(app, job.copy(state = "ready", attempts = 0))
-                    TakeStore.update(app, id) { it.copy(status = "pending", note = null) }
+                PendingStore.list(app).firstOrNull { it.id == id && it.state != "recording" }?.let { job ->
+                    PendingStore.save(app, job.copy(state = "ready", attempts = 0, forced = true))
+                    TakeStore.update(app, id) { it.copy(status = "pending", note = "Forzo il taglio: parto tra un attimo…") }
                 }
             }
-            ExportScheduler.kick(applicationContext)
+            ExportScheduler.force(applicationContext)
             lastSignature = ""
             handler.removeCallbacks(refresh)
             handler.post(refresh)
